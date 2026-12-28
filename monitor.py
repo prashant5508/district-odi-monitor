@@ -2,9 +2,8 @@ import os
 import re
 import sys
 from pathlib import Path
-from bs4 import BeautifulSoup
 import requests
-from curl_cffi import requests as cffi_requests
+from playwright.sync_api import sync_playwright
 
 EVENT_URL = (
     "https://www.district.in/events/"
@@ -46,23 +45,60 @@ def write_state(state: str) -> None:
     STATE_FILE.write_text(state, encoding="utf-8")
 
 
-def fetch_page_text() -> str:
-    resp = cffi_requests.get(
-        EVENT_URL,
-        impersonate="chrome",
-        headers={"Cache-Control": "no-cache", "Accept-Language": "en-IN,en;q=0.9"},
-        timeout=25,
-    )
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    return soup.get_text(" ", strip=True)
+def fetch_page_text() -> tuple[int | None, str]:
+    with sync_playwright() as p:
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ]
+        # Use GitHub runner's preinstalled Chrome first; fall back to Playwright Chromium
+        try:
+            browser = p.chromium.launch(
+                channel="chrome",
+                headless=True,
+                args=launch_args,
+            )
+        except Exception:
+            browser = p.chromium.launch(
+                headless=True,
+                args=launch_args,
+            )
+
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1366, "height": 768},
+            locale="en-IN",
+            timezone_id="Asia/Kolkata",
+        )
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+
+        page = context.new_page()
+        response = page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=45_000)
+        status_code = response.status if response else None
+
+        # Wait for React hydration or JS firewall check to settle
+        page.wait_for_timeout(5000)
+        body_text = page.locator("body").inner_text()
+        browser.close()
+        return status_code, body_text
 
 
-def inspect_status(page_text: str):
+def inspect_status(status_code: int | None, page_text: str):
     lower = page_text.lower()
 
     if "wankhede" not in lower and "india vs zimbabwe" not in lower:
-        return "INVALID", "Event text missing (possible bot challenge or JS-only page)."
+        preview = re.sub(r"\s+", " ", page_text).strip()[:120]
+        return (
+            "INVALID",
+            f"HTTP {status_code} — Event text missing (likely cloud IP block). Preview: {preview}",
+        )
 
     match = re.search(r"additional sale 2\.0(.{0,160})", page_text, re.IGNORECASE)
     raw_snippet = match.group(0) if match else page_text[:200]
@@ -81,10 +117,10 @@ def main() -> None:
     prev_state = read_prev_state()
 
     try:
-        page_text = fetch_page_text()
-        status, details = inspect_status(page_text)
+        status_code, page_text = fetch_page_text()
+        status, details = inspect_status(status_code, page_text)
     except Exception as exc:
-        status, details = "ERROR", f"Request failed: {exc}"
+        status, details = "ERROR", f"Playwright failed: {exc}"
 
     print(f"Status: {status} | Details: {details}")
 
@@ -102,20 +138,20 @@ def main() -> None:
 
     elif status == "UNCHANGED":
         if prev_state.startswith("ERROR|"):
-            send_telegram("✅ District monitor recovered. Sale is still TBA.")
-        write_state("UNCHANGED")
-        if SEND_TEST_ALERT:
+            send_telegram(
+                f"✅ District monitor recovered (Playwright active)!\nCurrent status:\n{details}\n\n🔗 {EVENT_URL}"
+            )
+        elif SEND_TEST_ALERT:
             send_telegram(
                 f"✅ District Monitor Active!\nCurrent status:\n{details}\n\n🔗 {EVENT_URL}"
             )
+        write_state("UNCHANGED")
 
     else:
-        # INVALID or ERROR — alert once so you know if cloud IPs get blocked
         err_state = f"ERROR|{details[:120]}"
         if not prev_state.startswith("ERROR|") or SEND_TEST_ALERT:
             send_telegram(
-                f"⚠️ District Monitor Warning ({status}):\n{details}\n\n"
-                "If this persists, GitHub's cloud IP may need Playwright headless mode."
+                f"⚠️ District Monitor Warning ({status}):\n{details}"
             )
         write_state(err_state)
 

@@ -46,6 +46,10 @@ jobs:
       - name: Save state if changed
         run: |
           if [ -n "$(git status --porcelain last_state.txt)" ]; then
+            cp last_state.txt /tmp/last_state.txt
+            git checkout -- last_state.txt 2>/dev/null || rm -f last_state.txt
+            git pull --rebase origin main
+            cp /tmp/last_state.txt last_state.txt
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add last_state.txt

@@ -2,8 +2,6 @@ name: District 3rd ODI Monitor
 
 on:
   schedule:
-    # Runs every 5 minutes, offset by 2 mins to avoid top-of-the-hour GitHub queue lag
-    # Change to '*/10 * * * *' if using a Private repository
     - cron: "2-59/5 * * * *"
   workflow_dispatch:
     inputs:
@@ -33,7 +31,13 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install --quiet curl_cffi beautifulsoup4 requests
+        run: pip install --quiet playwright requests
+
+      - name: Ensure Chrome is available
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            playwright install chromium --with-deps
+          fi
 
       - name: Check District event page
         env:

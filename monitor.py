@@ -2,8 +2,8 @@ import os
 import re
 import sys
 from pathlib import Path
+from bs4 import BeautifulSoup
 import requests
-from playwright.sync_api import sync_playwright
 
 EVENT_URL = (
     "https://www.district.in/events/"
@@ -13,6 +13,7 @@ STATE_FILE = Path("last_state.txt")
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+SCRAPER_API_KEY = os.environ.get("SCRAPER_API_KEY", "").strip()
 SEND_TEST_ALERT = os.environ.get("SEND_TEST_ALERT", "false").lower() == "true"
 
 
@@ -45,61 +46,58 @@ def write_state(state: str) -> None:
     STATE_FILE.write_text(state, encoding="utf-8")
 
 
-def fetch_page_text() -> tuple[int | None, str]:
-    with sync_playwright() as p:
-        launch_args = [
-            "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-        ]
-        # Use GitHub runner's preinstalled Chrome first; fall back to Playwright Chromium
+def fetch_via_scraperapi():
+    """
+    Tries ScraperAPI Indian proxies from cheapest to strongest mode:
+      1. Standard Indian IP (1-10 credits)
+      2. Indian residential proxy (10 credits)
+      3. Indian residential proxy + JS render (25 credits)
+    ScraperAPI does not charge credits for failed requests.
+    """
+    if not SCRAPER_API_KEY:
+        return "ERROR", "SCRAPER_API_KEY secret is missing in GitHub Settings.", "", "0"
+
+    modes = [
+        ("India Standard", {"country_code": "in"}),
+        ("India Residential", {"country_code": "in", "premium": "true"}),
+        (
+            "India Residential + JS",
+            {"country_code": "in", "premium": "true", "render": "true"},
+        ),
+    ]
+
+    last_error = "Unknown error"
+    for mode_name, extra_params in modes:
+        params = {
+            "api_key": SCRAPER_API_KEY,
+            "url": EVENT_URL,
+            **extra_params,
+        }
         try:
-            browser = p.chromium.launch(
-                channel="chrome",
-                headless=True,
-                args=launch_args,
-            )
-        except Exception:
-            browser = p.chromium.launch(
-                headless=True,
-                args=launch_args,
-            )
+            resp = requests.get("https://api.scraperapi.com/", params=params, timeout=70)
+            credit_cost = resp.headers.get("sa-credit-cost", "?")
+            print(f"[{mode_name}] HTTP {resp.status_code} | Credit cost: {credit_cost}")
 
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1366, "height": 768},
-            locale="en-IN",
-            timezone_id="Asia/Kolkata",
-        )
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
+            if resp.status_code == 403 and "credits" in resp.text.lower():
+                return "ERROR", "ScraperAPI credits exhausted.", mode_name, credit_cost
 
-        page = context.new_page()
-        response = page.goto(EVENT_URL, wait_until="domcontentloaded", timeout=45_000)
-        status_code = response.status if response else None
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                text = soup.get_text(" ", strip=True)
+                lower = text.lower()
+                if "wankhede" in lower or "india vs zimbabwe" in lower:
+                    return "OK", text, mode_name, credit_cost
+                last_error = f"{mode_name} returned HTTP 200 but event text was missing."
+            else:
+                last_error = f"{mode_name} returned HTTP {resp.status_code}."
+        except Exception as exc:
+            last_error = f"{mode_name} failed: {exc}"
 
-        # Wait for React hydration or JS firewall check to settle
-        page.wait_for_timeout(5000)
-        body_text = page.locator("body").inner_text()
-        browser.close()
-        return status_code, body_text
+    return "ERROR", last_error, "None", "0"
 
 
-def inspect_status(status_code: int | None, page_text: str):
+def inspect_status(page_text: str):
     lower = page_text.lower()
-
-    if "wankhede" not in lower and "india vs zimbabwe" not in lower:
-        preview = re.sub(r"\s+", " ", page_text).strip()[:120]
-        return (
-            "INVALID",
-            f"HTTP {status_code} — Event text missing (likely cloud IP block). Preview: {preview}",
-        )
-
     match = re.search(r"additional sale 2\.0(.{0,160})", page_text, re.IGNORECASE)
     raw_snippet = match.group(0) if match else page_text[:200]
     snippet = re.sub(r"\s+", " ", raw_snippet).strip()
@@ -115,14 +113,14 @@ def inspect_status(status_code: int | None, page_text: str):
 
 def main() -> None:
     prev_state = read_prev_state()
+    fetch_status, payload, mode_used, credit_cost = fetch_via_scraperapi()
 
-    try:
-        status_code, page_text = fetch_page_text()
-        status, details = inspect_status(status_code, page_text)
-    except Exception as exc:
-        status, details = "ERROR", f"Playwright failed: {exc}"
+    if fetch_status != "OK":
+        status, details = "ERROR", payload
+    else:
+        status, details = inspect_status(payload)
 
-    print(f"Status: {status} | Details: {details}")
+    print(f"Status: {status} | Mode: {mode_used} ({credit_cost} credits) | Details: {details}")
 
     if status == "CHANGED":
         new_state = f"CHANGED|{details}"
@@ -133,26 +131,26 @@ def main() -> None:
             write_state(new_state)
         elif SEND_TEST_ALERT:
             send_telegram(
-                f"✅ Test Alert — Page already updated:\n\n{details}\n\n🔗 {EVENT_URL}"
+                f"✅ Test Alert — Page already updated ({mode_used}, {credit_cost} credits):\n\n{details}\n\n🔗 {EVENT_URL}"
             )
 
     elif status == "UNCHANGED":
-        if prev_state.startswith("ERROR|"):
-            send_telegram(
-                f"✅ District monitor recovered (Playwright active)!\nCurrent status:\n{details}\n\n🔗 {EVENT_URL}"
-            )
-        elif SEND_TEST_ALERT:
-            send_telegram(
-                f"✅ District Monitor Active!\nCurrent status:\n{details}\n\n🔗 {EVENT_URL}"
-            )
         write_state("UNCHANGED")
+        if SEND_TEST_ALERT:
+            send_telegram(
+                f"✅ District Monitor Working 24/7!\n"
+                f"Proxy mode: {mode_used} ({credit_cost} credits/check)\n\n"
+                f"Current status:\n{details}\n\n🔗 {EVENT_URL}"
+            )
+        elif prev_state.startswith("ERROR|"):
+            send_telegram(
+                f"✅ District monitor recovered ({mode_used})!\nCurrent status:\n{details}"
+            )
 
     else:
         err_state = f"ERROR|{details[:120]}"
         if not prev_state.startswith("ERROR|") or SEND_TEST_ALERT:
-            send_telegram(
-                f"⚠️ District Monitor Warning ({status}):\n{details}"
-            )
+            send_telegram(f"⚠️ District Monitor Warning:\n{details}")
         write_state(err_state)
 
 
